@@ -77,6 +77,10 @@ public:
         uint64_t& scratchRecords);
     CoOccurrence build(const std::filesystem::path& path, const Ranking& ranking,
         uint64_t sampled, double pseudocount, int topics, long double solverWidth, uint64_t ram);
+    // Diagnostic: write the reduced, unnormalized symmetric matrix (upper triangle by rank;
+    // a diagonal entry holds twice the summed weight of same-feature pairs). Call before build().
+    void write_pairs(const std::filesystem::path& path, const Ranking& ranking,
+        const std::vector<std::string>& names, const std::filesystem::path& out) const;
 
 private:
     void add_dense(const std::vector<Pair>& sorted);

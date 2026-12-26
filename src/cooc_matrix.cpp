@@ -4,6 +4,7 @@
 #include <tbb/parallel_for.h>
 
 #include <algorithm>
+#include <iomanip>
 #include <numeric>
 
 namespace cooc_init {
@@ -171,6 +172,25 @@ void PairReducer::read_pairs(const fs::path& path, Visit visit) {
     std::ifstream input(path, std::ios::binary);
     if (!input) error("Cannot reopen co-occurrence matrix scratch data");
     for (Pair pair; read_fixed_record(input, pair);) visit(pair);
+}
+
+void PairReducer::write_pairs(const fs::path& path, const Ranking& ranking,
+    const std::vector<std::string>& names, const fs::path& out) const {
+    std::ofstream output(out);
+    if (!output) error("Cannot create co-occurrence pair output %s", out.c_str());
+    output << "feature_a\tfeature_b\tvalue\n" << std::setprecision(17);
+    const auto line = [&](uint32_t a, uint32_t b, double value) {
+        output << names[ranking.feature[a]] << '\t' << names[ranking.feature[b]] << '\t' << value << '\n';
+    };
+    const uint32_t leading = static_cast<uint32_t>(dense_.rows());
+    for (uint32_t a = 0; a < leading; ++a) {
+        for (uint32_t b = a; b < leading; ++b) {
+            if (dense_(b, a) != 0) line(a, b, dense_(b, a));
+        }
+    }
+    read_pairs(path, [&](const Pair& p) { line(p.a, p.b, p.value); });
+    output.close();
+    if (!output) error("Cannot write co-occurrence pair output %s", out.c_str());
 }
 
 MatrixXd CoOccurrence::multiply(const MatrixXd& input, tbb::task_arena& arena) const {

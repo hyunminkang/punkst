@@ -1,4 +1,6 @@
 #include "cooc_init.hpp"
+#include "kdtree_utils.hpp"
+#include "../ext/delaunator/delaunator.hpp"
 
 #include <Eigen/Cholesky>
 #include <Eigen/Eigenvalues>
@@ -19,6 +21,202 @@ namespace {
 using Eigen::Index;
 using Eigen::MatrixXd;
 using Eigen::VectorXd;
+
+void add_count(uint64_t& total, uint64_t count) {
+    if (UINT64_MAX - total < count) error("Co-occurrence count overflow");
+    total += count;
+}
+
+using XY = std::array<double, 2>;
+using Edge = std::pair<uint32_t, uint32_t>;
+
+void unique_edges(std::vector<Edge>& edges) {
+    std::sort(edges.begin(), edges.end());
+    edges.erase(std::unique(edges.begin(), edges.end()), edges.end());
+}
+
+bool triangulate(const std::vector<XY>& points, std::vector<Edge>& edges) {
+    std::vector<double> coords;
+    coords.reserve(2 * points.size());
+    // Center at the first coordinate to avoid feeding large global offsets to
+    // the triangle predicates.
+    for (const XY& xy : points) {
+        coords.push_back(xy[0] - points.front()[0]);
+        coords.push_back(xy[1] - points.front()[1]);
+    }
+    try {
+        const delaunator::Delaunator triangulation(coords);
+        const auto& triangles = triangulation.triangles;
+        if (triangles.empty() || triangles.size() % 3) return false;
+        std::vector<bool> seen(points.size(), false);
+        for (size_t i = 0; i < triangles.size(); ++i) {
+            const auto a = triangles[i], b = triangles[i % 3 == 2 ? i - 2 : i + 1];
+            if (a >= points.size() || b >= points.size() || a == b) return false;
+            seen[a] = true;
+            if (a < b || triangulation.halfedges[i] == delaunator::INVALID_INDEX)
+                edges.emplace_back(std::min(a, b), std::max(a, b));
+        }
+        unique_edges(edges);
+        return edges.size() <= 3 * points.size() - 6 &&
+            std::all_of(seen.begin(), seen.end(), [](bool value) { return value; });
+    } catch (const std::runtime_error&) {
+        return false;
+    }
+}
+
+std::vector<Edge> make_edges(const std::vector<XY>& points, const VertexOptions& options, VertexStats& stats) {
+    if (points.size() < 2) return {};
+    if (options.graph == VertexGraph::radius) {
+        // Every vertex pair closer than the radius; nanoflann takes the squared distance.
+        KDTreeVectorOfVectorsAdaptor<std::vector<XY>, double, 2> tree(2, points);
+        const double squared = options.radius * options.radius;
+        std::vector<nanoflann::ResultItem<size_t, double>> matches;
+        std::vector<Edge> edges;
+        for (size_t i = 0; i < points.size(); ++i) {
+            matches.clear();
+            const size_t begin = edges.size();
+            tree.index->radiusSearch(points[i].data(), squared, matches, nanoflann::SearchParameters(0, false));
+            for (const auto& match : matches)
+                if (match.first > i) edges.emplace_back(static_cast<uint32_t>(i), static_cast<uint32_t>(match.first));
+            std::sort(edges.begin() + begin, edges.end());
+        }
+        return edges;
+    }
+    if (points.size() == 2) return {{0, 1}};
+    std::vector<Edge> edges;
+    if (options.graph == VertexGraph::delaunay) {
+        if (triangulate(points, edges)) return edges;
+        ++stats.fallbacks;
+        edges.clear();
+    }
+    KDTreeVectorOfVectorsAdaptor<std::vector<XY>, double, 2> tree(2, points);
+    const size_t count = std::min(points.size(), static_cast<size_t>(options.knn) + 1);
+    std::vector<size_t> ids(count);
+    std::vector<double> distances(count);
+    for (size_t i = 0; i < points.size(); ++i) {
+        tree.query(points[i].data(), count, ids.data(), distances.data());
+        int added = 0;
+        for (size_t j : ids) {
+            if (j == i) continue;
+            edges.emplace_back(std::min(i, j), std::max(i, j));
+            if (++added == options.knn) break;
+        }
+    }
+    unique_edges(edges);
+    return edges;
+}
+
+double quantile(std::vector<double>& values, double fraction) {
+    const double rank = fraction * (values.size() - 1);
+    const size_t lower = static_cast<size_t>(rank);
+    auto pivot = values.begin() + lower;
+    std::nth_element(values.begin(), pivot, values.end());
+    if (lower + 1 == values.size()) return *pivot;
+    const double upper = *std::min_element(pivot + 1, values.end());
+    return *pivot + (rank - lower) * (upper - *pivot);
+}
+
+// Per-molecule pair cap. A molecule's candidate partners are the other molecules at its vertex
+// (weight 1) and the molecules at adjacent vertices (edge weight), without distinction; T is their
+// total weight. Molecules with T <= cap keep all their pairs. The others draw `cap` partners with
+// probability proportional to weight. Every molecule contributes half of each pair it takes part in
+// from its own side, so a pair of uncapped molecules keeps its full weight, the matrix stays
+// symmetric, and a capped molecule's own contribution is cap / 2 instead of T / 2.
+void capped_pairs(const std::vector<VertexRecord>& rows, const std::vector<size_t>& offsets,
+    const std::vector<Edge>& edges, const std::vector<double>& weights, int cap,
+    std::mt19937_64& rng, VertexStats& stats, PairReducer::Worker& pairs) {
+    const size_t vertices = offsets.size() - 1;
+    std::vector<double> molecules(vertices, 0.0), candidates(vertices, 0.0);
+    for (size_t i = 0; i < vertices; ++i)
+        for (size_t a = offsets[i]; a < offsets[i + 1]; ++a) molecules[i] += rows[a].count;
+    std::vector<size_t> start(vertices + 1, 0);
+    for (size_t e = 0; e < edges.size(); ++e)
+        if (weights[e] > 0) { ++start[edges[e].first + 1]; ++start[edges[e].second + 1]; }
+    for (size_t i = 0; i < vertices; ++i) start[i + 1] += start[i];
+    std::vector<std::pair<uint32_t, double>> adjacent(start[vertices]);
+    {
+        std::vector<size_t> next(start.begin(), start.end() - 1);
+        for (size_t e = 0; e < edges.size(); ++e) {
+            if (!(weights[e] > 0)) continue;
+            const auto [i, j] = edges[e];
+            adjacent[next[i]++] = {j, weights[e]};
+            adjacent[next[j]++] = {i, weights[e]};
+        }
+    }
+    for (size_t i = 0; i < vertices; ++i) {
+        candidates[i] = molecules[i] - 1;
+        for (size_t k = start[i]; k < start[i + 1]; ++k)
+            candidates[i] += adjacent[k].second * molecules[adjacent[k].first];
+    }
+    const auto exact = [&](size_t i) { return candidates[i] <= cap; };
+    for (size_t e = 0; e < edges.size(); ++e) {
+        if (!(weights[e] > 0)) continue;
+        const auto [i, j] = edges[e];
+        const double side = 0.5 * (static_cast<double>(exact(i)) + static_cast<double>(exact(j)));
+        if (side == 0) continue;
+        for (size_t a = offsets[i]; a < offsets[i + 1]; ++a) {
+            for (size_t b = offsets[j]; b < offsets[j + 1]; ++b) {
+                const long double combinations = static_cast<long double>(rows[a].count) * rows[b].count;
+                stats.spatialMoleculeEdges += side * combinations;
+                pairs.add(rows[a].gene, rows[b].gene, weights[e] * side * combinations);
+            }
+        }
+    }
+    std::vector<uint32_t> genes;
+    std::vector<double> cumulative;
+    for (size_t i = 0; i < vertices; ++i) {
+        if (exact(i)) {
+            for (size_t a = offsets[i]; a < offsets[i + 1]; ++a) {
+                for (size_t b = a; b < offsets[i + 1]; ++b) {
+                    const long double combinations = static_cast<long double>(rows[a].count) *
+                        (a == b ? rows[a].count - 1 : rows[b].count) / (a == b ? 2 : 1);
+                    if (combinations == 0) continue;
+                    stats.coincidentMoleculeEdges += combinations;
+                    pairs.add(rows[a].gene, rows[b].gene, combinations);
+                }
+            }
+            continue;
+        }
+        // Candidate pool: this vertex's records first (including the drawing molecule itself,
+        // rejected below), then the adjacent vertices' records weighted by edge weight.
+        genes.clear();
+        cumulative.clear();
+        double total = 0;
+        for (size_t a = offsets[i]; a < offsets[i + 1]; ++a) {
+            total += rows[a].count;
+            genes.push_back(rows[a].gene);
+            cumulative.push_back(total);
+        }
+        for (size_t k = start[i]; k < start[i + 1]; ++k) {
+            const auto [j, weight] = adjacent[k];
+            for (size_t b = offsets[j]; b < offsets[j + 1]; ++b) {
+                total += weight * rows[b].count;
+                genes.push_back(rows[b].gene);
+                cumulative.push_back(total);
+            }
+        }
+        std::uniform_real_distribution<double> uniform(0.0, total);
+        for (size_t a = offsets[i]; a < offsets[i + 1]; ++a) {
+            const size_t self = a - offsets[i];
+            const double selfStart = self ? cumulative[self - 1] : 0.0;
+            if (rows[a].count > UINT64_MAX / static_cast<uint64_t>(cap))
+                error("Co-occurrence partner draw count overflow");
+            const uint64_t draws = rows[a].count * static_cast<uint64_t>(cap);
+            for (uint64_t d = 0; d < draws; ++d) {
+                size_t k;
+                double u;
+                do {
+                    u = uniform(rng);
+                    k = std::min<size_t>(std::upper_bound(cumulative.begin(), cumulative.end(), u) - cumulative.begin(),
+                        cumulative.size() - 1);
+                } while (k == self && u < selfStart + 1.0);
+                pairs.add(rows[a].gene, genes[k], 0.5);
+            }
+            add_count(stats.cappedMolecules, rows[a].count);
+            add_count(stats.pairDraws, draws);
+        }
+    }
+}
 
 // Block principal pivoting (Kim & Park 2011) for every row of
 // min_X ||A X^T - B^T|| with X >= 0, given gram = A^T A and rhs = B A.
@@ -219,6 +417,108 @@ MatrixXd decorrelate(const MatrixXd& rotation) {
 
 } // namespace
 
+void VertexStats::merge(const VertexStats& other) {
+    add_count(vertices, other.vertices);
+    add_count(candidateEdges, other.candidateEdges);
+    add_count(spatialEdges, other.spatialEdges);
+    add_count(fallbacks, other.fallbacks);
+    spatialMoleculeEdges += other.spatialMoleculeEdges;
+    coincidentMoleculeEdges += other.coincidentMoleculeEdges;
+    add_count(cappedMolecules, other.cappedMolecules);
+    add_count(pairDraws, other.pairDraws);
+}
+
+VertexStats accumulate_vertex_pairs(std::vector<VertexRecord>& rows, const VertexOptions& options,
+    std::mt19937_64& rng, PairReducer::Worker& pairs) {
+    VertexStats stats;
+    if (rows.size() >= UINT32_MAX) error("Too many retained records in a single tile");
+    std::sort(rows.begin(), rows.end(), [](const VertexRecord& a, const VertexRecord& b) {
+        return std::tie(a.xy, a.gene) < std::tie(b.xy, b.gene);
+    });
+    size_t unique = 0;
+    for (const auto row : rows) {
+        if (unique && rows[unique - 1].xy == row.xy && rows[unique - 1].gene == row.gene) {
+            add_count(rows[unique - 1].count, row.count);
+        } else {
+            rows[unique++] = row;
+        }
+    }
+    rows.resize(unique);
+    std::vector<XY> vertices;
+    std::vector<size_t> offsets;
+    for (size_t i = 0; i < rows.size(); ++i) {
+        if (i == 0 || rows[i - 1].xy != rows[i].xy) {
+            vertices.push_back(rows[i].xy);
+            offsets.push_back(i);
+        }
+    }
+    offsets.push_back(rows.size());
+    stats.vertices = vertices.size();
+    auto edges = make_edges(vertices, options, stats);
+    stats.candidateEdges = edges.size();
+
+    const bool prune = options.graph != VertexGraph::radius;
+    std::vector<double> lengths, logs;
+    lengths.reserve(edges.size());
+    if (prune) logs.reserve(edges.size());
+    for (auto [i, j] : edges) {
+        const double length = std::hypot(vertices[i][0] - vertices[j][0], vertices[i][1] - vertices[j][1]);
+        if (!(length > 0) || !std::isfinite(length)) error("Invalid molecule edge length");
+        lengths.push_back(length);
+        if (prune) logs.push_back(std::log10(length));
+    }
+    std::vector<double> weights(edges.size(), 0.0);
+    if (!edges.empty()) {
+        // Delaunay and kNN edges longer than the bulk are pruned; the radius already bounds edge length.
+        double median = 0, cutoff = 0, mad = 0;
+        if (prune) {
+            median = quantile(logs, 0.5);
+            for (double& value : logs) value = std::abs(value - median);
+            mad = quantile(logs, 0.5);
+            cutoff = median + 2 * 1.4826 * mad;
+        }
+        std::vector<double> kept;
+        kept.reserve(edges.size());
+        for (size_t i = 0; i < edges.size(); ++i) {
+            const double logLength = prune ? std::log10(lengths[i]) : 0.0;
+            if (!prune || (mad == 0 ? logLength <= median : logLength < cutoff)) kept.push_back(lengths[i]);
+            else lengths[i] = 0;
+        }
+        stats.spatialEdges = kept.size();
+        const double scale = quantile(kept, 0.3);
+        for (size_t e = 0; e < edges.size(); ++e)
+            if (lengths[e] != 0) weights[e] = scale / std::max(scale, lengths[e]);
+    }
+    if (options.pairCap > 0) {
+        capped_pairs(rows, offsets, edges, weights, options.pairCap, rng, stats, pairs);
+        return stats;
+    }
+    for (size_t e = 0; e < edges.size(); ++e) {
+        if (lengths[e] == 0) continue;
+        auto [i, j] = edges[e];
+        const double weight = weights[e];
+        for (size_t a = offsets[i]; a < offsets[i + 1]; ++a) {
+            for (size_t b = offsets[j]; b < offsets[j + 1]; ++b) {
+                const long double combinations = static_cast<long double>(rows[a].count) * rows[b].count;
+                stats.spatialMoleculeEdges += combinations;
+                pairs.add(rows[a].gene, rows[b].gene, weight * combinations);
+            }
+        }
+    }
+    for (size_t i = 0; i < vertices.size(); ++i) {
+        for (size_t a = offsets[i]; a < offsets[i + 1]; ++a) {
+            for (size_t b = a; b < offsets[i + 1]; ++b) {
+                const long double combinations = static_cast<long double>(rows[a].count) *
+                    (a == b ? rows[a].count - 1 : rows[b].count) / (a == b ? 2 : 1);
+                if (combinations == 0) continue;
+                stats.coincidentMoleculeEdges += combinations;
+                pairs.add(rows[a].gene, rows[b].gene, combinations);
+            }
+        }
+    }
+    return stats;
+}
+
 Fit nmf(const Product& multiply, Index genes, int topics, double maxValue,
     double sum, double squaredNorm, const VectorXd& scale,
     double tolerance, int maxIterations, std::mt19937_64& rng) {
@@ -304,6 +604,13 @@ Fit ica(const Product& multiply, Index genes, int topics, double tolerance,
         fit.minorityMass(k) = 0.5 * (1 - std::abs(signedProfiles.col(k).sum()) / mass);
     }
     return fit;
+}
+
+VectorXd topic_abundance(const MatrixXd& profiles, const VectorXd& weights, const VectorXd& counts) {
+    const VectorXd mixture = profiles * weights;
+    VectorXd ratio(counts.size());
+    for (Index g = 0; g < counts.size(); ++g) ratio(g) = mixture(g) > 0 ? counts(g) / mixture(g) : 0;
+    return weights.cwiseProduct(profiles.transpose() * ratio);
 }
 
 } // namespace cooc_init

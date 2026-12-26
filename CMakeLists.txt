@@ -281,7 +281,7 @@ if (PUNKST_HAVE_FAISS_ANN)
     ${CMAKE_CURRENT_SOURCE_DIR}/src
   )
   target_link_libraries(punkst_faiss_ann PRIVATE
-    Eigen3::Eigen ${PUNKST_FAISS_TARGET})
+    Eigen3::Eigen TBB::tbb ${PUNKST_FAISS_TARGET})
 endif()
 
 set(SOURCE_FILES
@@ -371,6 +371,8 @@ set(SOURCE_FILES
     src/cooc_init.cpp
     src/cooc_init.hpp
     src/cooc_matrix.cpp
+    src/cooc_pixel.cpp
+    src/cooc_pixel.hpp
     src/cooc_matrix.hpp
     src/markerselection.hpp
     script/coloc2markers.cpp

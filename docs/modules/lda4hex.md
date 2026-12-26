@@ -65,53 +65,6 @@ For 10X input, the data are loaded into memory. When multiple datasets are provi
 
 If `--dataset-id` is omitted, dataset IDs default to `1`, `2`, `3`, ... in input order.
 
-## Initialize topics with `cooc-init`
-
-Build a starting model from nearby molecules in a regular `pts2tiles` TSV
-and index. Supply the training feature list with raw molecule totals in the
-second column. The initializer sums those totals and divides by the indexed
-tile area to estimate density before reading the TSV. A filtered feature
-list gives the density estimate for its listed molecules. The graph pass
-reports the observed eligible and retained totals separately.
-
-For legacy text indexes, `--max-ram-gb` estimates tile record counts from the
-average bytes per record in the largest tile by byte range. This estimate is
-approximate when record lengths vary by tile. If the sampled tile contains no
-records, the command warns and continues with the RAM target disabled.
-
-```bash
-punkst cooc-init --in-tsv sample.tsv --in-index sample.index \
-  --features sample.features.tsv --icol-int 3 --n-topics 24 \
-  --threads 4 --out-prefix sample.cooc
-
-punkst topic-model --in-data hex.txt --in-meta hex.json \
-  --features sample.features.tsv --model-prior sample.cooc.model.tsv \
-  --out-prefix sample.fit
-```
-
-Omit `--icol-int` for one molecule per row. Coordinates default to columns
-0 and 1 and the feature name to column 2. The graph uses XY coordinates
-within each tile, including for 3D input. Delaunay is the default, with
-kNN fallback for degenerate tiles. Set `--cooc-graph knn` to always use kNN.
-The density cap defaults to 5 molecules/µm². Set `--cooc-density-cap 0`
-to disable thinning. Pairs among the `--cooc-dense-max-genes` features
-(default 5500) with the largest supplied totals accumulate in memory, which
-takes 8 bytes times the square of that count (242 MB at 5500). Pairs that
-involve any other feature are reduced through sorted scratch runs in
-`--temp-dir`.
-
-Symmetric NMF is the default. Experimental `--cooc-method ica` whitens with
-matrix-free Eigen subspace iteration and uses absolute FastICA loadings,
-which can combine opposing gene sets into one profile. The `.json` report
-records sampling, graph and matrix statistics, solver convergence, and
-stage timing and sampled memory. NMF rows whose nonnegative least-squares
-update does not converge keep their last solution clipped at zero. They are
-counted in `nnls_unconverged_rows`.
-
-To reproduce the exploratory benchmark learning schedule, pass `--tau0 0`
-to every `topic-model` arm. In SVB the seed shapes the first minibatch's
-inference and the first global update replaces the initial matrix.
-
 ## `topic-model`
 
 ### Required
@@ -572,3 +525,57 @@ result column defaults to that name for custom input and to `barcode` for
 For 10X, match the earlier transform's `--keep-barcodes` setting and dataset
 IDs. IDs are matched exactly. Duplicate IDs and result IDs absent from the
 count input are errors.
+
+
+## Initialize topics with `cooc-init`
+
+(Note: this is experimental. It does not uniformly outperform defaul random initialization in real data.)
+
+`cooc-init` builds a starting model for `topic-model` from local gene co-occurrence patterns.
+It reads the output from [`pts2tiles`](./pts2tiles.md): TSV, index, and a feature list including total counts.
+
+```bash
+punkst cooc-init --in-tsv sample.tsv --in-index sample.index \
+  --features sample.features.tsv --icol-int 3 --n-topics 24 \
+  --threads 4 --out-prefix sample.cooc
+
+punkst topic-model --in-data hex.txt --in-meta hex.json \
+  --features sample.features.tsv --model-prior sample.cooc.model.tsv \
+  --out-prefix sample.fit
+```
+
+`--icol-int` specifies the 0-based column index for molecule count;
+omit it if the data encodes one molecule per row.
+The outputs are `<prefix>.model.tsv` and a run report `<prefix>.json`.
+Each topic's column in the model sums to its estimated number of molecules.
+
+By default (`--cooc-graph delaunay`) each molecule pairs with its neighbours
+in a Delaunay graph, which suits single-molecule platforms; `knn` is an alternative,
+and `radius` with `--cooc-radius` connects locations closer than the given distance in µm.
+`--cooc-pair-cap N` limits each molecule to N random partners drawn from its own and
+neighbouring locations, which bounds the work on dense data; the default 0 uses all pairs.
+
+Data denser than a threshold are randomly thinned for calculating the coocurrence, default density cutoff is `--cooc-density-cap 5` for 5 molecules/µm². Setting it to 0 disables thinning.
+
+Pair counts for the 5500 most abundant features (`--cooc-dense-max-genes`)
+are held in memory; the rest merged using a temporary directory specified by `--temp-dir`.
+`--max-ram-gb` sets a memory target.
+
+### Grid platforms: `--cooc-graph pixel`
+
+For platforms such as VisiumHD or StrataMap that measure many molecules on each spot, use pixel mode.
+
+```bash
+punkst cooc-init --in-tsv sample.tsv --in-index sample.index \
+  --features sample.features.tsv --icol-int 3 --n-topics 48 \
+  --cooc-graph pixel --cooc-pixel-size 2 --threads 24 --out-prefix sample.cooc
+```
+
+`--cooc-pixel-size` is the pixel side length in µm; 2 for VisiumHD.
+Pixels with fewer than `--cooc-pixel-min-molecules` molecules (default 7)
+also pair with their adjacent pixels; 0 uses only within-pixel pairs.
+Each molecule contributes the same total weight, whether its pixel is dense or sparse.
+
+By default each molecule pairs with about 6 random molecules from its
+pixel rather than all of them, which is faster and changes the result only
+slightly. `--cooc-pixel-max-partners` sets this number; 0 uses all pairs.
